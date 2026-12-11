@@ -171,7 +171,10 @@ export function createApp(): express.Express {
   };
 
   app.get('/health', handleHealth);
-  app.get('/api/health', handleHealth);
+  // Stateless keep-warm probe for uptime monitors; deliberately avoids Neon.
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'course-to-telegram-api' });
+  });
   app.get('/favicon.ico', (_req, res) => {
     res.status(204).end();
   });
@@ -252,9 +255,12 @@ export function createApp(): express.Express {
       _next: express.NextFunction
     ) => {
       const message = err instanceof Error ? err.message : 'Internal server error';
+      const multerCode = (err as { code?: string } | null)?.code;
       const statusCode = message.startsWith('Origin not allowed by CORS')
         ? 403
-        : 500;
+        : multerCode === 'LIMIT_FILE_SIZE'
+          ? 413
+          : 500;
       res.status(statusCode).json({ error: message });
     }
   );

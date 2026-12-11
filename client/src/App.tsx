@@ -522,6 +522,7 @@ export function App() {
                       const ok = await ws.startCourse(sendNow, rebuild);
                       if (ok) setActiveTab('lessons');
                     }}
+                    onRetryFailedExtraction={ws.retryFailedPdfPages}
                     onPause={ws.pauseCourse}
                     onResume={ws.resumeCourse}
                     onSendDueDayNow={ws.sendDueDayNow}

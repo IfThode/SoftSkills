@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { env } from '../config/env.js';
 import {
   getCourseById,
@@ -8,7 +5,6 @@ import {
   updateCourseConfig,
   type CourseTopicRecord,
   type CourseWithTopics,
-  type ExtractedImageRef,
 } from '../db/courseRepo.js';
 import {
   getLessonById,
@@ -18,9 +14,12 @@ import {
   type LessonView,
 } from '../db/lessonRepo.js';
 import {
-  extractPdfRange,
-  sliceMarkdownByPageRange,
-} from '../extractor/pdfExtractor.js';
+  ensurePdfPageRows,
+  listPdfPages,
+  retryFailedPdfPages,
+  setCourseExtractionState,
+} from '../db/pdfPageRepo.js';
+import { sliceMarkdownByPageRange } from '../extractor/pdfExtractor.js';
 import { computeInitialScheduleIso } from '../scheduler/scheduleMath.js';
 import { getStorage } from '../storage/cloudinaryStorage.js';
 import {
@@ -48,70 +47,19 @@ export async function loadAuthoritativeMaterial(
   let rawMarkdown = '';
 
   if (course.source_type === 'pdf') {
-    if (!forceReextract && course.extracted_md_public_id) {
+    if (course.extraction_status === 'done') {
+      const pages = await listPdfPages(course.id, course.start_page, course.end_page);
+      rawMarkdown = pages
+        .filter((page) => page.status === 'extracted' || page.status === 'ocr_done')
+        .map((page) => `<!-- page ${page.page_number} -->\n${page.markdown}`)
+        .join('\n\n');
+    } else if (!forceReextract && course.extracted_md_public_id) {
       rawMarkdown = await storage.fetchRawText({
         publicId: course.extracted_md_public_id,
         resourceType: 'raw',
       });
     } else {
-      const workDir = fs.mkdtempSync(
-        path.join(os.tmpdir(), `course-extract-${course.id}-`)
-      );
-      const localPdfPath = path.join(workDir, 'source.pdf');
-      const localExtractDir = path.join(workDir, 'out');
-
-      try {
-        await storage.downloadAssetToFile({
-          publicId: course.source_public_id,
-          resourceType: 'raw',
-          destPath: localPdfPath,
-        });
-
-        const extracted = await extractPdfRange(
-          localPdfPath,
-          localExtractDir,
-          course.start_page,
-          course.end_page
-        );
-        rawMarkdown = extracted.markdown;
-
-        const uploadedMd = await storage.uploadRawBuffer({
-          content: rawMarkdown,
-          folder: `extracted/${course.id}`,
-          filename: `p${course.start_page}-${course.end_page}_book.md`,
-        });
-
-        // Upload any raster/vector images produced by extract.py into Cloudinary images/
-        const imagesDir = path.join(localExtractDir, 'images');
-        const imageRefs: ExtractedImageRef[] = [];
-        if (fs.existsSync(imagesDir)) {
-          const files = fs.readdirSync(imagesDir);
-          for (const file of files) {
-            const imgPath = path.join(imagesDir, file);
-            if (!fs.statSync(imgPath).isFile()) continue;
-            const uploadedImg = await storage.uploadImageFromFile({
-              filePath: imgPath,
-              folder: `images/${course.id}`,
-              filename: file,
-            });
-            imageRefs.push({
-              filename: file,
-              public_id: uploadedImg.publicId,
-              resource_type: 'image',
-              url: uploadedImg.url,
-            });
-          }
-        }
-
-        await updateCourseConfig(course.id, {
-          extracted_md_public_id: uploadedMd.publicId,
-          extracted_md_resource_type: uploadedMd.resourceType,
-          extracted_md_url: uploadedMd.url,
-          extracted_images: imageRefs,
-        });
-      } finally {
-        fs.rmSync(workDir, { recursive: true, force: true });
-      }
+      throw new Error('PDF extraction has not completed. Start extraction and retry after it finishes.');
     }
   } else {
     rawMarkdown = await storage.fetchRawText({
@@ -886,6 +834,19 @@ export async function generateAndStartCourse(
           : 'Loading and slicing Markdown outline...',
       last_error: null,
     });
+
+    if (course.source_type === 'pdf' && course.extraction_status !== 'done') {
+      await ensurePdfPageRows(courseId, course.start_page, course.end_page);
+      if (course.extraction_status === 'failed') {
+        await retryFailedPdfPages(courseId, course.start_page, course.end_page);
+      }
+      await setCourseExtractionState(courseId, 'running', '0 pages extracted');
+      await updateCourseConfig(courseId, {
+        status: 'generating',
+        generation_progress: `Extracting pages ${course.start_page}-${course.end_page} in the background...`,
+      });
+      return;
+    }
 
     const material = await loadAuthoritativeMaterial(course, false);
 

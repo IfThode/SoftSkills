@@ -43,7 +43,7 @@ export function createPgPool(connectionString: string, max: number = 10): Pool {
     connectionString,
     max,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 15000,
+    connectionTimeoutMillis: 12000,
     ssl: resolveSslConfig(connectionString),
   });
 }
@@ -112,6 +112,8 @@ export const SCHEMA_SQL = `
     generation_progress TEXT,
     next_due_day INTEGER,
     next_delivery_at TIMESTAMPTZ,
+    extraction_status TEXT NOT NULL DEFAULT 'idle' CHECK (extraction_status IN ('idle', 'running', 'done', 'failed')),
+    extraction_progress TEXT NOT NULL DEFAULT '',
     last_error TEXT,
     pdf_reading_seconds INTEGER NOT NULL DEFAULT 0 CHECK (pdf_reading_seconds >= 0),
     pdf_last_read_at TIMESTAMPTZ,
@@ -151,8 +153,10 @@ export const SCHEMA_SQL = `
     last_read_at TIMESTAMPTZ,
     status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'generating', 'ready', 'sending', 'delivered', 'failed')),
     delivery_mode TEXT CHECK (delivery_mode IN ('scheduled', 'manual_override', 'manual_resend', 'retry')),
+    attempts INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     next_retry_at TIMESTAMPTZ,
+    locked_at TIMESTAMPTZ,
     last_error TEXT,
     telegram_message_id BIGINT,
     generated_at TIMESTAMPTZ,
@@ -175,6 +179,20 @@ export const SCHEMA_SQL = `
     telegram_message_id BIGINT,
     error_message TEXT,
     attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE TABLE IF NOT EXISTS pdf_pages (
+    id TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    page_number INTEGER NOT NULL CHECK (page_number > 0),
+    markdown TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT 'text' CHECK (method IN ('text', 'ocr')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'extracted', 'ocr_needed', 'ocr_done', 'failed')),
+    quality_score REAL,
+    error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(course_id, page_number)
   );
 
   CREATE TABLE IF NOT EXISTS gemini_api_keys (
@@ -218,6 +236,32 @@ export const SCHEMA_SQL = `
 
   ALTER TABLE courses
     ADD COLUMN IF NOT EXISTS pdf_last_read_at TIMESTAMPTZ;
+
+  ALTER TABLE courses
+    ADD COLUMN IF NOT EXISTS extraction_status TEXT NOT NULL DEFAULT 'idle';
+
+  ALTER TABLE courses
+    ADD COLUMN IF NOT EXISTS extraction_progress TEXT NOT NULL DEFAULT '';
+
+  DO $$ BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conname = 'courses_extraction_status_check'
+    ) THEN
+      ALTER TABLE courses ADD CONSTRAINT courses_extraction_status_check
+        CHECK (extraction_status IN ('idle', 'running', 'done', 'failed'));
+    END IF;
+  END $$;
+
+  ALTER TABLE lessons
+    ADD COLUMN IF NOT EXISTS locked_at TIMESTAMPTZ;
+
+  ALTER TABLE lessons
+    ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+
+  UPDATE lessons SET attempts = GREATEST(attempts, retry_count + CASE WHEN delivered_at IS NOT NULL THEN 1 ELSE 0 END);
+
+  UPDATE lessons SET locked_at = updated_at
+    WHERE status = 'sending' AND locked_at IS NULL;
 
   DO $$
   DECLARE
@@ -290,6 +334,9 @@ export const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_delivery_logs_course ON delivery_logs(course_id, attempted_at DESC);
   CREATE INDEX IF NOT EXISTS idx_gemini_keys_status ON gemini_api_keys(status, cooldown_until);
   CREATE INDEX IF NOT EXISTS idx_ai_keys_provider_status ON gemini_api_keys(provider, status, cooldown_until);
+  CREATE INDEX IF NOT EXISTS idx_lessons_delivery_retry ON lessons(status, next_retry_at, locked_at);
+  CREATE INDEX IF NOT EXISTS idx_courses_delivery_schedule ON courses(status, next_delivery_at);
+  CREATE INDEX IF NOT EXISTS idx_pdf_pages_course_status ON pdf_pages(course_id, status, page_number);
 `;
 
 export async function runMigrations(
@@ -302,7 +349,20 @@ export async function runMigrations(
 
   const directPool = createPgPool(directConnectionString, 2);
   try {
-    await directPool.query(SCHEMA_SQL);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await directPool.query(SCHEMA_SQL);
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        }
+      }
+    }
+    if (lastError) throw lastError;
   } finally {
     await directPool.end();
   }
@@ -314,6 +374,7 @@ export async function recoverStaleInFlightStates(): Promise<void> {
     `UPDATE lessons
      SET status = CASE WHEN has_content THEN 'ready' ELSE 'failed' END,
          last_error = COALESCE(last_error, 'Interrupted by server restart or timeout'),
+         locked_at = NULL,
          updated_at = NOW()
      WHERE status IN ('sending', 'generating')
        AND updated_at < NOW() - INTERVAL '5 minutes'`
@@ -325,7 +386,8 @@ export async function recoverStaleInFlightStates(): Promise<void> {
          last_error = COALESCE(last_error, 'Lesson generation interrupted by server restart or timeout'),
          updated_at = NOW()
      WHERE status = 'generating'
-       AND updated_at < NOW() - INTERVAL '10 minutes'`
+       AND updated_at < NOW() - INTERVAL '10 minutes'
+       AND NOT (source_type = 'pdf' AND extraction_status = 'running')`
   );
 }
 
@@ -334,6 +396,20 @@ export async function initDatabase(): Promise<void> {
     throw new Error('DATABASE_URL environment variable is required.');
   }
   await runMigrations();
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await getDb().query('SELECT 1');
+      lastError = undefined;
+      break;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+      }
+    }
+  }
+  if (lastError) throw lastError;
   await recoverStaleInFlightStates();
 }
 

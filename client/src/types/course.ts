@@ -59,6 +59,8 @@ export interface Course {
   generation_progress: string | null;
   next_due_day: number | null;
   next_delivery_at: string | null;
+  extraction_status: 'idle' | 'running' | 'done' | 'failed';
+  extraction_progress: string;
   last_error: string | null;
   pdf_reading_seconds: number;
   pdf_last_read_at: string | null;
@@ -92,6 +94,7 @@ export interface Lesson {
   last_read_at: string | null;
   status: LessonStatus;
   delivery_mode: DeliveryMode | null;
+  attempts: number;
   retry_count: number;
   next_retry_at: string | null;
   last_error: string | null;

@@ -337,7 +337,7 @@ test('Separate Chat and Concept Generation model settings route independently an
     model: 'gemini-2.5-flash',
   });
 
-  const healthRes = await fetch(`${baseUrl}/api/health`);
+  const healthRes = await fetch(`${baseUrl}/health`);
   assert.equal(healthRes.status, 200);
   const healthJson = (await healthRes.json()) as {
     chatSetting: { provider: string; model: string };

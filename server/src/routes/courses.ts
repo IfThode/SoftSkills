@@ -24,6 +24,12 @@ import {
   type TopicMappingInput,
 } from '../db/courseRepo.js';
 import {
+  ensurePdfPageRows,
+  getPdfExtractionStatus,
+  retryFailedPdfPages,
+  setCourseExtractionState,
+} from '../db/pdfPageRepo.js';
+import {
   clearDeliveryLogsByCourse,
   deleteDeliveryLogById,
   deleteLessonsByCourse,
@@ -66,7 +72,7 @@ const upload = multer({
     },
   }),
   limits: {
-    fileSize: 80 * 1024 * 1024, // 80 MB streamed directly to disk then Cloudinary
+    fileSize: 50 * 1024 * 1024,
   },
 });
 
@@ -165,6 +171,21 @@ coursesRouter.post('/upload', upload.single('file'), async (req, res) => {
     return;
   }
 
+  if (ext === '.pdf') {
+    const magic = Buffer.alloc(5);
+    const fd = fs.openSync(uploadedFile.path, 'r');
+    try {
+      fs.readSync(fd, magic, 0, magic.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (magic.toString('ascii') !== '%PDF-') {
+      fs.rmSync(uploadedFile.path, { force: true });
+      res.status(400).json({ error: 'The uploaded file is not a valid PDF.' });
+      return;
+    }
+  }
+
   const courseId = crypto.randomUUID();
   const storage = getStorage();
 
@@ -218,10 +239,66 @@ coursesRouter.post('/upload', upload.single('file'), async (req, res) => {
   } catch (err) {
     await storage.deleteCourseFolder(courseId).catch(() => {});
     const message = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: `Failed to process uploaded file: ${message}` });
+    res.status(400).json({ error: `Failed to process upload: ${message}` });
   } finally {
     fs.rmSync(uploadedFile.path, { force: true });
   }
+});
+
+coursesRouter.get('/:id/extraction-status', async (req, res) => {
+  const course = await getCourseById(req.params.id);
+  if (!course) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+  if (course.source_type !== 'pdf') {
+    res.status(400).json({ error: 'Extraction status is only available for PDF courses.' });
+    return;
+  }
+  const extraction = await getPdfExtractionStatus(
+    course.id,
+    course.start_page,
+    course.end_page
+  );
+  res.json({
+    ...extraction,
+    pages: extraction.pages.map((page) => ({
+      page_number: page.page_number,
+      status: page.status,
+      method: page.method,
+      quality_score: page.quality_score,
+      error: page.error,
+    })),
+  });
+});
+
+coursesRouter.post('/:id/extraction-status/retry-failed', async (req, res) => {
+  const course = await getCourseById(req.params.id);
+  if (!course) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+  if (course.source_type !== 'pdf') {
+    res.status(400).json({ error: 'Extraction retry is only available for PDF courses.' });
+    return;
+  }
+  const retriedCount = await retryFailedPdfPages(
+    course.id,
+    course.start_page,
+    course.end_page
+  );
+  if (retriedCount === 0) {
+    res.status(409).json({ error: 'There are no failed PDF pages to retry.' });
+    return;
+  }
+  await ensurePdfPageRows(course.id, course.start_page, course.end_page);
+  await setCourseExtractionState(course.id, 'running', `0/${course.end_page - course.start_page + 1} pages extracted`);
+  await updateCourseConfig(course.id, {
+    status: 'generating',
+    generation_progress: 'Retrying failed PDF pages in the background...',
+    last_error: null,
+  });
+  res.status(202).json({ retriedCount, extraction_status: 'running' });
 });
 
 coursesRouter.get('/:id/pdf', async (req, res) => {
@@ -523,6 +600,10 @@ coursesRouter.patch('/:id', async (req, res) => {
           : course.status,
     });
 
+    if (rangeChanged && course.source_type === 'pdf') {
+      await setCourseExtractionState(course.id, 'idle', '');
+    }
+
     if (normalizedTopics) {
       await replaceCourseTopics(course.id, normalizedTopics);
     }
@@ -616,6 +697,25 @@ coursesRouter.post('/:id/detect-topics', async (req, res) => {
   const course = await getCourseById(req.params.id);
   if (!course) {
     res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+
+  if (
+    course.source_type === 'pdf' &&
+    course.extraction_status !== 'done' &&
+    !course.extracted_md_public_id
+  ) {
+    await ensurePdfPageRows(course.id, course.start_page, course.end_page);
+    if (course.extraction_status !== 'running') {
+      if (course.extraction_status === 'failed') {
+        await retryFailedPdfPages(course.id, course.start_page, course.end_page);
+      }
+      await setCourseExtractionState(course.id, 'running', '0 pages extracted');
+    }
+    res.status(202).json({
+      extracting: true,
+      progress: course.extraction_progress || 'Queued for background extraction.',
+    });
     return;
   }
 

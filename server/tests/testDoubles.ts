@@ -150,6 +150,7 @@ export class InMemoryPgExecutor implements DbExecutor {
   logs: Array<Record<string, unknown>> = [];
   geminiKeys = new Map<string, Record<string, unknown>>();
   appMeta = new Map<string, string>();
+  pdfPages = new Map<string, Record<string, unknown>>();
   private logSeq = 1;
 
   async query<T extends QueryResultRow = QueryResultRow>(
@@ -352,6 +353,64 @@ export class InMemoryPgExecutor implements DbExecutor {
     }
 
     // Lessons
+    if (sql.startsWith('WITH candidates AS ( SELECT l.id FROM lessons l JOIN courses c')) {
+      const now = Date.now();
+      const limit = Number(params[0] || 1);
+      const maxRetries = Number(params[1] || 5);
+      const candidates = Array.from(this.lessons.values())
+        .filter((l) => {
+          const c = this.courses.get(String(l.course_id));
+          if (c?.status !== 'active' || !l.has_content) return false;
+          const scheduledDue =
+            l.status === 'ready' &&
+            Number(c.next_due_day) === Number(l.study_day) &&
+            Date.parse(String(c.next_delivery_at || '')) <= now;
+          const retryDue =
+            l.status === 'failed' &&
+            Number(l.retry_count || 0) < maxRetries &&
+            Boolean(l.next_retry_at) &&
+            Date.parse(String(l.next_retry_at)) <= now;
+          const staleSending =
+            l.status === 'sending' &&
+            Boolean(l.locked_at) &&
+            now - Date.parse(String(l.locked_at)) > 5 * 60 * 1000;
+          return scheduledDue || retryDue || staleSending;
+        })
+        .sort((a, b) =>
+          Date.parse(String(a.next_retry_at || this.courses.get(String(a.course_id))?.next_delivery_at || a.updated_at)) -
+          Date.parse(String(b.next_retry_at || this.courses.get(String(b.course_id))?.next_delivery_at || b.updated_at))
+        )
+        .slice(0, limit);
+      for (const l of candidates) {
+        l.status = 'sending';
+        l.attempts = Number(l.attempts || 0) + 1;
+        l.locked_at = new Date().toISOString();
+        l.updated_at = l.locked_at;
+      }
+      return qr(candidates.map((l) => this.joinLessonTopic(l)) as T[]);
+    }
+
+    if (sql.startsWith('SELECT DISTINCT p.course_id FROM pdf_pages')) {
+      return qr([] as T[]);
+    }
+    if (sql.startsWith("SELECT id FROM courses WHERE source_type = 'pdf'")) {
+      return qr([] as T[]);
+    }
+
+    if (sql.startsWith('SELECT status, COUNT(*)::text AS count FROM lessons')) {
+      const counts = new Map<string, number>();
+      for (const lesson of this.lessons.values()) {
+        const status = String(lesson.status);
+        if (['ready', 'sending', 'failed'].includes(status)) {
+          counts.set(status, (counts.get(status) || 0) + 1);
+        }
+      }
+      return qr(Array.from(counts, ([status, count]) => ({ status, count: String(count) })) as T[]);
+    }
+    if (sql.startsWith('SELECT EXTRACT(EPOCH FROM (NOW() - MIN(c.next_delivery_at)))::text AS age_seconds')) {
+      return qr([{ age_seconds: null }] as unknown as T[]);
+    }
+
     if (sql.includes('FROM lessons l JOIN course_topics t ON t.id = l.topic_id WHERE l.course_id = $1')) {
       const rows = Array.from(this.lessons.values())
         .filter((l) => l.course_id === params[0])
@@ -439,7 +498,9 @@ export class InMemoryPgExecutor implements DbExecutor {
         status: 'planned',
         delivery_mode: null,
         retry_count: 0,
+        attempts: 0,
         next_retry_at: null,
+        locked_at: null,
         last_error: null,
         telegram_message_id: null,
         generated_at: null,
@@ -476,6 +537,8 @@ export class InMemoryPgExecutor implements DbExecutor {
         return qr([] as T[], 0);
       }
       l.status = 'sending';
+      l.attempts = Number(l.attempts || 0) + 1;
+      l.locked_at = params[0];
       l.updated_at = params[0];
       return qr([{ id: l.id }] as unknown as T[], 1);
     }
@@ -485,6 +548,7 @@ export class InMemoryPgExecutor implements DbExecutor {
       if (!l) return qr([] as T[], 0);
       Object.assign(l, {
         status: 'delivered',
+        locked_at: null,
         last_error: params[0],
         updated_at: params[1],
       });
@@ -500,13 +564,14 @@ export class InMemoryPgExecutor implements DbExecutor {
         telegram_message_id: params[1],
         delivered_at: params[2],
         next_retry_at: null,
+        locked_at: null,
         last_error: null,
         updated_at: params[3],
       });
       return qr([] as T[], 1);
     }
 
-    if (sql.startsWith("UPDATE lessons SET status = 'failed'")) {
+    if (sql.startsWith("UPDATE lessons SET status = 'failed', retry_count = retry_count + 1")) {
       const l = this.lessons.get(String(params[3]));
       if (!l) return qr([] as T[], 0);
       Object.assign(l, {
@@ -515,6 +580,21 @@ export class InMemoryPgExecutor implements DbExecutor {
         next_retry_at: params[0],
         last_error: params[1],
         updated_at: params[2],
+        locked_at: null,
+      });
+      return qr([] as T[], 1);
+    }
+
+    if (sql.startsWith("UPDATE lessons SET status = 'failed', attempts = GREATEST(0, attempts - 1)")) {
+      const l = this.lessons.get(String(params[3]));
+      if (!l) return qr([] as T[], 0);
+      Object.assign(l, {
+        status: 'failed',
+        attempts: Math.max(0, Number(l.attempts || 0) - 1),
+        next_retry_at: params[0],
+        last_error: params[1],
+        updated_at: params[2],
+        locked_at: null,
       });
       return qr([] as T[], 1);
     }
@@ -685,7 +765,9 @@ export class InMemoryPgExecutor implements DbExecutor {
     }
 
     if (sql.startsWith('INSERT INTO app_meta')) {
-      if (sql.includes("'seeded_env_key_fps'")) {
+      if (sql.includes("'last_cron_tick_at'")) {
+        this.appMeta.set('last_cron_tick_at', String(params[0]));
+      } else if (sql.includes("'seeded_env_key_fps'")) {
         this.appMeta.set('seeded_env_key_fps', String(params[0]));
       } else if (sql.includes("'groq_model'")) {
         this.appMeta.set('groq_model', String(params[0]));

@@ -34,6 +34,7 @@ interface ScheduleBannerProps {
   deliveredCount: number;
   pendingAction: PendingCourseAction;
   onStart: (sendFirstImmediately: boolean, regenerateAll?: boolean) => void;
+  onRetryFailedExtraction: () => void;
   onPause: () => void;
   onResume: () => void;
   onSendDueDayNow: (studyDay: number) => void;
@@ -81,6 +82,7 @@ export function ScheduleBanner({
   deliveredCount,
   pendingAction,
   onStart,
+  onRetryFailedExtraction,
   onPause,
   onResume,
   onSendDueDayNow,
@@ -695,6 +697,32 @@ export function ScheduleBanner({
             </div>
           </div>
         )}
+
+        {course.source_type === 'pdf' && course.extraction_status === 'running' && (
+          <div className="alert alert--info" role="status" aria-live="polite">
+            <Loader2 size={15} className="spin" aria-hidden="true" />
+            <span>PDF extraction: {course.extraction_progress || 'queued'}</span>
+          </div>
+        )}
+
+        {course.source_type === 'pdf' &&
+          course.extraction_status === 'done' &&
+          course.extraction_progress.includes('failed pages:') && (
+            <div className="alert alert--warning" role="status">
+              <span>Some pages could not be extracted. {course.extraction_progress}</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={isActionPending}
+                onClick={onRetryFailedExtraction}
+              >
+                {pendingAction === 'retry-extraction' ? (
+                  <Loader2 size={14} className="spin" aria-hidden="true" />
+                ) : null}
+                Retry failed pages
+              </button>
+            </div>
+          )}
 
         {course.last_error && (
           <div className="alert alert--error" role="alert">

@@ -153,7 +153,7 @@ export function computeRetryAtIso(
   if (retryAfterSeconds && retryAfterSeconds > 0) {
     return new Date(now.getTime() + (retryAfterSeconds + 2) * 1000).toISOString();
   }
-  const backoffSeconds = [60, 300, 900, 1800, 3600];
+  const backoffSeconds = [60, 300, 900, 3600];
   const waitSec =
     backoffSeconds[Math.min(Math.max(0, retryCount), backoffSeconds.length - 1)];
   return new Date(now.getTime() + waitSec * 1000).toISOString();

@@ -44,6 +44,8 @@ export interface CourseRecord {
   generation_progress: string | null;
   next_due_day: number | null;
   next_delivery_at: string | null;
+  extraction_status: 'idle' | 'running' | 'done' | 'failed';
+  extraction_progress: string;
   last_error: string | null;
   pdf_reading_seconds: number;
   pdf_last_read_at: string | null;
@@ -122,6 +124,9 @@ function hydrateCourse(row: Record<string, unknown>): CourseRecord {
         ? Number(row.next_due_day)
         : null,
     next_delivery_at: toIso(row.next_delivery_at),
+    extraction_status:
+      (row.extraction_status as CourseRecord['extraction_status']) || 'idle',
+    extraction_progress: String(row.extraction_progress || ''),
     last_error: row.last_error ? String(row.last_error) : null,
     pdf_reading_seconds: Math.max(0, Number(row.pdf_reading_seconds || 0)),
     pdf_last_read_at: toIso(row.pdf_last_read_at),

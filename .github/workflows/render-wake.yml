@@ -2,7 +2,7 @@ name: Render Wake-up and Due Lesson Scheduler
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -39,7 +39,7 @@ jobs:
 
           while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
             echo "Health probe attempt $ATTEMPT/$MAX_ATTEMPTS..."
-            HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 60 "${BASE_URL}/health" || echo "000")
+            HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 60 "${BASE_URL}/api/health" || echo "000")
             if [ "$HTTP_CODE" = "200" ]; then
               echo "Backend is awake and healthy (HTTP 200)."
               cat /tmp/health.json
@@ -58,41 +58,12 @@ jobs:
 
       - name: Trigger protected due-lesson cron tick
         env:
-          RENDER_BACKEND_URL: ${{ secrets.RENDER_BACKEND_URL }}
-          RENDER_CRON_SECRET: ${{ secrets.RENDER_CRON_SECRET }}
+          URL: ${{ secrets.RENDER_BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.RENDER_CRON_SECRET }}
         run: |
-          BASE_URL="${RENDER_BACKEND_URL%/}"
-          MAX_ATTEMPTS=3
-          ATTEMPT=1
-
-          while [ "$ATTEMPT" -le "$MAX_ATTEMPTS" ]; do
-            echo "Cron tick attempt $ATTEMPT/$MAX_ATTEMPTS..."
-            HTTP_CODE=$(curl -sS -o /tmp/cron.json -w "%{http_code}" --max-time 90 \
-              -X POST \
-              -H "Authorization: Bearer ${RENDER_CRON_SECRET}" \
-              -H "Content-Type: application/json" \
-              "${BASE_URL}/api/internal/cron/tick" || echo "000")
-
-            if [ "$HTTP_CODE" = "200" ]; then
-              echo "Scheduled tick completed successfully (HTTP 200):"
-              cat /tmp/cron.json
-              echo ""
-              exit 0
-            fi
-
-            if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "503" ]; then
-              echo "::error::Cron authentication/configuration failed (HTTP $HTTP_CODE)."
-              cat /tmp/cron.json || true
-              exit 1
-            fi
-
-            echo "Transient failure on cron tick (HTTP $HTTP_CODE)."
-            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
-              sleep 10
-            fi
-            ATTEMPT=$((ATTEMPT + 1))
-          done
-
-          echo "::error::Cron tick failed after $MAX_ATTEMPTS attempts."
-          cat /tmp/cron.json || true
-          exit 1
+          URL="${URL%/}"
+          curl --fail --max-time 90 --retry 3 --retry-delay 10 \
+            -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            "$URL/api/internal/cron/tick"

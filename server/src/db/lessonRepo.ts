@@ -34,8 +34,10 @@ export interface LessonRecord {
   last_read_at: string | null;
   status: LessonStatus;
   delivery_mode: DeliveryMode | null;
+  attempts: number;
   retry_count: number;
   next_retry_at: string | null;
+  locked_at: string | null;
   last_error: string | null;
   telegram_message_id: number | null;
   generated_at: string | null;
@@ -109,8 +111,10 @@ function hydrateLesson(row: Record<string, unknown>): LessonView {
     last_read_at: toIso(row.last_read_at),
     status: row.status as LessonStatus,
     delivery_mode: (row.delivery_mode as DeliveryMode | null) ?? null,
+    attempts: Number(row.attempts || 0),
     retry_count: Number(row.retry_count || 0),
     next_retry_at: toIso(row.next_retry_at),
+    locked_at: toIso(row.locked_at),
     last_error: row.last_error ? String(row.last_error) : null,
     telegram_message_id:
       row.telegram_message_id !== null && row.telegram_message_id !== undefined
@@ -319,19 +323,68 @@ async function claimLessonWithStatuses(
   const now = new Date().toISOString();
   const sql = allowResend
     ? `UPDATE lessons
-       SET status = 'sending', updated_at = $1
+       SET status = 'sending', attempts = attempts + 1, locked_at = $1, updated_at = $1
        WHERE id = $2
          AND status = 'delivered'
          AND has_content = TRUE
        RETURNING id`
     : `UPDATE lessons
-       SET status = 'sending', updated_at = $1
+       SET status = 'sending', attempts = attempts + 1, locked_at = $1, updated_at = $1
        WHERE id = $2
          AND status IN ('ready', 'failed')
          AND has_content = TRUE
        RETURNING id`;
   const res = await db.query<{ id: string }>(sql, [now, lessonId]);
   return (res.rowCount || 0) === 1;
+}
+
+/**
+ * Claim one due lesson in a single PostgreSQL statement. SKIP LOCKED makes this
+ * safe across independent Render instances and external cron triggers.
+ */
+export async function claimDueLessons(
+  limit: number = 1,
+  maxRetries: number = 5,
+  db: DbExecutor = getDb()
+): Promise<LessonView[]> {
+  const boundedLimit = Math.min(20, Math.max(1, Math.floor(limit)));
+  const res = await db.query<Record<string, unknown>>(
+    `WITH candidates AS (
+       SELECT l.id
+       FROM lessons l
+       JOIN courses c ON c.id = l.course_id
+       WHERE c.status = 'active'
+         AND l.has_content = TRUE
+         AND (
+           (l.status = 'ready'
+             AND c.next_due_day = l.study_day
+             AND c.next_delivery_at <= NOW())
+           OR (l.status = 'failed'
+             AND l.retry_count < $2
+             AND l.next_retry_at IS NOT NULL
+             AND l.next_retry_at <= NOW())
+           OR (l.status = 'sending'
+             AND l.locked_at < NOW() - INTERVAL '5 minutes')
+         )
+       ORDER BY COALESCE(l.next_retry_at, c.next_delivery_at, l.updated_at) ASC,
+                l.study_day ASC, l.id ASC
+       LIMIT $1
+       FOR UPDATE OF l SKIP LOCKED
+     ), claimed AS (
+       UPDATE lessons l
+       SET status = 'sending', attempts = attempts + 1, locked_at = NOW(), updated_at = NOW()
+       FROM candidates c
+       WHERE l.id = c.id
+       RETURNING l.*
+     )
+     SELECT claimed.*, t.course_topic_name, t.topic_slug,
+            t.telegram_topic_name, t.message_thread_id
+     FROM claimed
+     JOIN course_topics t ON t.id = claimed.topic_id
+     ORDER BY claimed.study_day ASC, claimed.filename ASC`,
+    [boundedLimit, maxRetries]
+  );
+  return res.rows.map(hydrateLesson);
 }
 
 /**
@@ -368,6 +421,7 @@ export async function restoreLessonDeliveredState(
     `UPDATE lessons SET
       status = 'delivered',
       last_error = $1,
+      locked_at = NULL,
       updated_at = $2
      WHERE id = $3`,
     [errorMessage, now, lessonId]
@@ -392,6 +446,7 @@ export async function markLessonDelivered(
       telegram_message_id = $2,
       delivered_at = $3,
       next_retry_at = NULL,
+      locked_at = NULL,
       last_error = NULL,
       updated_at = $4
      WHERE id = $5`,
@@ -422,11 +477,32 @@ export async function markLessonFailed(
       retry_count = retry_count + 1,
       next_retry_at = $1,
       last_error = $2,
-      updated_at = $3
+      updated_at = $3,
+      locked_at = NULL
      WHERE id = $4`,
     [details.next_retry_at, details.error_message, now, lessonId]
   );
 
+  return getLessonById(lessonId, db);
+}
+
+export async function scheduleLessonRetryWithoutPenalty(
+  lessonId: string,
+  details: { error_message: string; next_retry_at: string },
+  db: DbExecutor = getDb()
+): Promise<LessonView | null> {
+  const now = new Date().toISOString();
+  await db.query(
+    `UPDATE lessons SET
+      status = 'failed',
+      attempts = GREATEST(0, attempts - 1),
+      next_retry_at = $1,
+      last_error = $2,
+      locked_at = NULL,
+      updated_at = $3
+     WHERE id = $4`,
+    [details.next_retry_at, details.error_message, now, lessonId]
+  );
   return getLessonById(lessonId, db);
 }
 

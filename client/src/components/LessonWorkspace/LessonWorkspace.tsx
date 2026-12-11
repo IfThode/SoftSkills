@@ -165,6 +165,7 @@ export function LessonWorkspace({
 
               const sentCount =
                 sentCounts.get(lesson.id) || (lesson.status === 'delivered' ? 1 : 0);
+              const attemptCount = lesson.attempts || 0;
 
               return (
                 <tr key={lesson.id}>
@@ -298,6 +299,15 @@ export function LessonWorkspace({
                           title={`Sent ${sentCount} times`}
                         >
                           {sentCount}x
+                        </span>
+                      )}
+                      {attemptCount > 0 && (
+                        <span
+                          className="tabular"
+                          style={{ fontSize: '11px', color: 'var(--text-2)' }}
+                          title={`${attemptCount} delivery attempt(s) recorded`}
+                        >
+                          {attemptCount} attempt{attemptCount === 1 ? '' : 's'}
                         </span>
                       )}
                     </div>

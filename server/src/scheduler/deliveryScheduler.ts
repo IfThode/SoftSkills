@@ -1,21 +1,30 @@
-import { tryWithAdvisoryLock } from '../db/connection.js';
+import { getDb, tryWithAdvisoryLock } from '../db/connection.js';
+import { env } from '../config/env.js';
+import {
+  isCourseGenerating,
+  generateAndStartCourse,
+} from '../ai/lessonGenerator.js';
+import {
+  listPdfCoursesReadyForGeneration,
+} from '../db/pdfPageRepo.js';
+import { processPdfExtractionBatch } from '../services/pdfExtractionWorker.js';
 import {
   getCourseById,
-  listActiveCoursesDue,
   updateCourseConfig,
   type CourseWithTopics,
 } from '../db/courseRepo.js';
 import {
   claimLessonForDelivery,
   claimLessonForResend,
+  claimDueLessons,
   findNextPendingStudyDay,
   getLessonById,
   listLessonsByCourse,
-  listLessonsDueForRetry,
   markLessonDelivered,
   markLessonFailed,
   recordDeliveryLog,
   restoreLessonDeliveredState,
+  scheduleLessonRetryWithoutPenalty,
   type DeliveryMode,
   type LessonView,
 } from '../db/lessonRepo.js';
@@ -27,14 +36,15 @@ import {
 } from '../telegram/telegramClient.js';
 import {
   computeNextDaySlotIso,
-  computeRetryAtIso,
 } from './scheduleMath.js';
+import { planDeliveryFailure } from './deliveryPolicy.js';
 
 const MAX_RETRIES = 5;
 const SCHEDULER_ADVISORY_LOCK_ID = 8842019;
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let tickRunning = false;
+let lastTickAt: string | null = null;
 
 export interface SchedulerTickSummary {
   processedAt: string;
@@ -43,17 +53,23 @@ export interface SchedulerTickSummary {
   retryLessonsChecked: number;
   deliveredCount: number;
   failedCount: number;
+  claimed: number;
+  sent: number;
+  failed: number;
+  retried: number;
+  durationMs: number;
 }
 
 async function deliverSingleLesson(
   course: CourseWithTopics,
   lesson: LessonView,
   triggerType: DeliveryMode,
-  allowResend: boolean = false
+  allowResend: boolean = false,
+  alreadyClaimed: boolean = false
 ): Promise<{ ok: boolean; error?: string }> {
-  const claimed = allowResend
+  const claimed = alreadyClaimed || (allowResend
     ? await claimLessonForResend(lesson.id)
-    : await claimLessonForDelivery(lesson.id);
+    : await claimLessonForDelivery(lesson.id));
   if (!claimed) {
     const fresh = await getLessonById(lesson.id);
     if (fresh?.status === 'sending') {
@@ -116,6 +132,7 @@ async function deliverSingleLesson(
       messageThreadId: threadId,
       filename: lesson.filename,
       markdownContent,
+      timeoutMs: alreadyClaimed ? 18000 : 45000,
     });
 
     const deliveredAt = new Date().toISOString();
@@ -141,21 +158,34 @@ async function deliverSingleLesson(
   } catch (err) {
     const isTgErr = err instanceof TelegramDeliveryError;
     const message = err instanceof Error ? err.message : String(err);
+    let reportedMessage = message;
 
     if (allowResend) {
       await restoreLessonDeliveredState(lesson.id, `Resend failed: ${message}`);
     } else {
       const retryAfter = isTgErr ? err.retryAfterSeconds : null;
       const retryable = isTgErr ? err.retryable : true;
-      const nextRetryAt =
-        retryable && lesson.retry_count + 1 < MAX_RETRIES
-          ? computeRetryAtIso(lesson.retry_count, retryAfter)
-          : null;
-
-      await markLessonFailed(lesson.id, {
-        error_message: message,
-        next_retry_at: nextRetryAt,
-      });
+      const failurePlan = planDeliveryFailure({
+        statusCode: isTgErr ? err.statusCode : null,
+        retryable,
+        retryAfterSeconds: retryAfter,
+      }, lesson.retry_count, MAX_RETRIES);
+      if (failurePlan.permanent) {
+        reportedMessage = isTgErr
+          ? `Permanent Telegram error; no retry: ${message}`
+          : `Permanent delivery error; no retry: ${message}`;
+      }
+      if (!failurePlan.incrementAttempt && failurePlan.nextRetryAt) {
+        await scheduleLessonRetryWithoutPenalty(lesson.id, {
+          error_message: message,
+          next_retry_at: failurePlan.nextRetryAt,
+        });
+      } else {
+        await markLessonFailed(lesson.id, {
+          error_message: reportedMessage,
+          next_retry_at: failurePlan.nextRetryAt,
+        });
+      }
     }
 
     await recordDeliveryLog({
@@ -167,10 +197,10 @@ async function deliverSingleLesson(
       message_thread_id: threadId,
       trigger_type: triggerType,
       status: 'failed',
-      error_message: message,
+      error_message: reportedMessage,
     });
 
-    return { ok: false, error: message };
+    return { ok: false, error: reportedMessage };
   }
 }
 
@@ -338,16 +368,24 @@ export async function resendDeliveredLessonManually(
 }
 
 export async function runSchedulerTick(): Promise<SchedulerTickSummary> {
-  const processedAt = new Date().toISOString();
+  const startedAt = Date.now();
+  const processedAt = new Date(startedAt).toISOString();
+  lastTickAt = processedAt;
+  const emptySummary = (skippedDueToLock: boolean): SchedulerTickSummary => ({
+    processedAt,
+    skippedDueToLock,
+    dueCoursesChecked: 0,
+    retryLessonsChecked: 0,
+    deliveredCount: 0,
+    failedCount: 0,
+    claimed: 0,
+    sent: 0,
+    failed: 0,
+    retried: 0,
+    durationMs: Date.now() - startedAt,
+  });
   if (tickRunning) {
-    return {
-      processedAt,
-      skippedDueToLock: true,
-      dueCoursesChecked: 0,
-      retryLessonsChecked: 0,
-      deliveredCount: 0,
-      failedCount: 0,
-    };
+    return emptySummary(true);
   }
   tickRunning = true;
 
@@ -355,68 +393,42 @@ export async function runSchedulerTick(): Promise<SchedulerTickSummary> {
     const lockAttempt = await tryWithAdvisoryLock(
       SCHEDULER_ADVISORY_LOCK_ID,
       async () => {
-        const now = new Date();
-        const nowIso = now.toISOString();
-
-        let deliveredCount = 0;
+        await getDb().query(
+          `INSERT INTO app_meta (key, value) VALUES ('last_cron_tick_at', $1)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [processedAt]
+        );
+        // cron-job.org's free tier closes HTTP requests after 30 seconds.
+        const deadline = startedAt + 25000;
+        let claimedCount = 0;
+        let sentCount = 0;
         let failedCount = 0;
+        let retriedCount = 0;
+        const checkedCourses = new Set<string>();
 
-        const dueCourses = await listActiveCoursesDue(nowIso);
-        for (const course of dueCourses) {
-          if (course.next_due_day === null) continue;
+        // Leave one bounded Telegram send window (18 s) plus the per-group gap.
+        while (Date.now() < deadline - 22000) {
+          const [lesson] = await claimDueLessons(1, MAX_RETRIES);
+          if (!lesson) break;
+          claimedCount += 1;
+          checkedCourses.add(lesson.course_id);
 
-          const dayLessons = (await listLessonsByCourse(course.id)).filter(
-            (l) => l.study_day === course.next_due_day && l.status !== 'delivered'
-          );
-
-          if (dayLessons.length === 0) {
-            await advanceCourseScheduleIfDayComplete(
-              course,
-              course.next_due_day,
-              now
-            );
+          const course = await getCourseById(lesson.course_id);
+          if (!course || course.status !== 'active') {
+            await markLessonFailed(lesson.id, {
+              error_message: 'Course is not active; scheduled delivery was not sent.',
+              next_retry_at: null,
+            });
+            failedCount += 1;
             continue;
           }
 
-          const readyNow = dayLessons.filter(
-            (l) =>
-              l.status === 'ready' ||
-              (l.status === 'failed' &&
-                l.retry_count < MAX_RETRIES &&
-                (!l.next_retry_at || l.next_retry_at <= nowIso))
-          );
-
-          let anyDelivered = false;
-          for (const lesson of readyNow) {
-            const mode: DeliveryMode =
-              lesson.status === 'failed' ? 'retry' : 'scheduled';
-            const res = await deliverSingleLesson(course, lesson, mode);
-            if (res.ok) {
-              deliveredCount += 1;
-              anyDelivered = true;
-            } else {
-              failedCount += 1;
-            }
-          }
-
-          const freshCourse = await getCourseById(course.id);
-          if (freshCourse && anyDelivered) {
-            await advanceCourseScheduleIfDayComplete(
-              freshCourse,
-              course.next_due_day,
-              new Date()
-            );
-          }
-        }
-
-        const retryLessons = await listLessonsDueForRetry(nowIso, MAX_RETRIES);
-        for (const lesson of retryLessons) {
-          const course = await getCourseById(lesson.course_id);
-          if (!course || course.status !== 'active') continue;
-
-          const res = await deliverSingleLesson(course, lesson, 'retry');
-          if (res.ok) {
-            deliveredCount += 1;
+          const wasRetry = lesson.next_retry_at !== null;
+          const mode: DeliveryMode = wasRetry ? 'retry' : 'scheduled';
+          if (wasRetry) retriedCount += 1;
+          const result = await deliverSingleLesson(course, lesson, mode, false, true);
+          if (result.ok) {
+            sentCount += 1;
             const freshCourse = await getCourseById(course.id);
             if (freshCourse) {
               await advanceCourseScheduleIfDayComplete(
@@ -430,26 +442,45 @@ export async function runSchedulerTick(): Promise<SchedulerTickSummary> {
           }
         }
 
+        if (Date.now() < deadline - 15000) {
+          await processPdfExtractionBatch(deadline, 5);
+        }
+        const pdfCoursesReady = await listPdfCoursesReadyForGeneration();
+        for (const courseId of pdfCoursesReady) {
+          if (!isCourseGenerating(courseId)) {
+            const course = await getCourseById(courseId);
+            const regenerateAll = Boolean(
+              course?.generation_progress?.startsWith('Retrying failed PDF pages')
+            );
+            void generateAndStartCourse(courseId, {
+              startCourseAfterGeneration: true,
+              sendFirstDayImmediately: true,
+              regenerateAll,
+            }).catch((err) => {
+              const message = err instanceof Error ? err.message : String(err);
+              console.error(`[course ${courseId}] Background generation resume failed: ${message}`);
+            });
+          }
+        }
+
         return {
-          processedAt: nowIso,
+          processedAt: new Date().toISOString(),
           skippedDueToLock: false,
-          dueCoursesChecked: dueCourses.length,
-          retryLessonsChecked: retryLessons.length,
-          deliveredCount,
+          dueCoursesChecked: checkedCourses.size,
+          retryLessonsChecked: retriedCount,
+          deliveredCount: sentCount,
           failedCount,
+          claimed: claimedCount,
+          sent: sentCount,
+          failed: failedCount,
+          retried: retriedCount,
+          durationMs: Date.now() - startedAt,
         };
       }
     );
 
     if (!lockAttempt.acquired || !lockAttempt.result) {
-      return {
-        processedAt,
-        skippedDueToLock: true,
-        dueCoursesChecked: 0,
-        retryLessonsChecked: 0,
-        deliveredCount: 0,
-        failedCount: 0,
-      };
+      return emptySummary(true);
     }
 
     return lockAttempt.result;
@@ -461,7 +492,46 @@ export async function runSchedulerTick(): Promise<SchedulerTickSummary> {
   }
 }
 
+export async function getSchedulerStatus(): Promise<{
+  lastTickAt: string | null;
+  pending: number;
+  sending: number;
+  failed: number;
+  oldestOverdueLessonAgeSeconds: number | null;
+}> {
+  const db = getDb();
+  const [counts, overdue, persistedTick] = await Promise.all([
+    db.query<{ status: string; count: string }>(
+      `SELECT status, COUNT(*)::text AS count
+       FROM lessons WHERE status IN ('ready', 'sending', 'failed')
+       GROUP BY status`
+    ),
+    db.query<{ age_seconds: string | null }>(
+      `SELECT EXTRACT(EPOCH FROM (NOW() - MIN(c.next_delivery_at)))::text AS age_seconds
+       FROM lessons l JOIN courses c ON c.id = l.course_id
+       WHERE c.status = 'active' AND c.next_due_day = l.study_day
+         AND c.next_delivery_at < NOW() AND l.has_content = TRUE
+         AND l.status IN ('ready', 'failed')`
+    ),
+    db.query<{ value: string }>(
+      'SELECT value FROM app_meta WHERE key = $1',
+      ['last_cron_tick_at']
+    ),
+  ]);
+  const byStatus = new Map(counts.rows.map((row) => [row.status, Number(row.count)]));
+  const age = overdue.rows[0]?.age_seconds;
+  return {
+    lastTickAt: persistedTick.rows[0]?.value || lastTickAt,
+    pending: byStatus.get('ready') || 0,
+    sending: byStatus.get('sending') || 0,
+    failed: byStatus.get('failed') || 0,
+    oldestOverdueLessonAgeSeconds:
+      age === null || age === undefined ? null : Math.max(0, Number(age)),
+  };
+}
+
 export function startScheduler(intervalMs: number = 30000): void {
+  if (!env.enableInternalScheduler) return;
   if (schedulerTimer) return;
   void runSchedulerTick().catch(() => {});
   schedulerTimer = setInterval(() => {

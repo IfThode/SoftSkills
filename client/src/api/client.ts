@@ -394,8 +394,12 @@ export const api = {
     );
   },
 
-  detectTopics(courseId: string): Promise<{ topics: DetectedTopic[] }> {
-    return requestJson<{ topics: DetectedTopic[] }>(
+  detectTopics(courseId: string): Promise<{
+    topics?: DetectedTopic[];
+    extracting?: boolean;
+    progress?: string;
+  }> {
+    return requestJson(
       `/api/courses/${encodeURIComponent(courseId)}/detect-topics`,
       { method: 'POST' }
     );
@@ -412,6 +416,33 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(options),
       }
+    );
+  },
+
+  getPdfExtractionStatus(courseId: string): Promise<{
+    status: 'idle' | 'running' | 'done' | 'failed';
+    progress: string;
+    total: number;
+    done: number;
+    failedPages: number[];
+    pages: Array<{
+      page_number: number;
+      status: 'pending' | 'extracted' | 'ocr_needed' | 'ocr_done' | 'failed';
+      method: 'text' | 'ocr';
+      quality_score: number | null;
+      error: string | null;
+    }>;
+  }> {
+    return requestJson(`/api/courses/${encodeURIComponent(courseId)}/extraction-status`);
+  },
+
+  retryFailedPdfPages(courseId: string): Promise<{
+    retriedCount: number;
+    extraction_status: 'running';
+  }> {
+    return requestJson(
+      `/api/courses/${encodeURIComponent(courseId)}/extraction-status/retry-failed`,
+      { method: 'POST' }
     );
   },
 

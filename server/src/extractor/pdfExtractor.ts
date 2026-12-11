@@ -82,18 +82,32 @@ export async function inspectPdf(pdfPath: string): Promise<PdfScanInfo> {
   }
   const py = await resolvePythonWithPyMuPdf();
   const inline = [
-    'import json, sys',
-    'sys.path.insert(0, sys.argv[1])',
-    'import extract',
-    'info = extract.scan_document(sys.argv[2])',
-    'print(json.dumps({"pages": info.get("pages", 1), "meta": info.get("meta", {})}))',
-  ].join('; ');
+    'import json, sys, pymupdf as fitz',
+    'doc = fitz.open(sys.argv[1])',
+    'if doc.needs_pass: raise SystemExit("PDF_PASSWORD_PROTECTED")',
+    'info = {"pages": len(doc), "meta": doc.metadata or {}}',
+    'doc.close()',
+    'print(json.dumps(info))',
+  ].join('\n');
 
-  const { stdout } = await execFileAsync(
-    py.bin,
-    [...py.baseArgs, '-c', inline, env.rootDir, pdfPath],
-    { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
-  );
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(
+      py.bin,
+      [...py.baseArgs, '-c', inline, pdfPath],
+      { timeout: 60000, maxBuffer: 10 * 1024 * 1024 }
+    ));
+  } catch (err) {
+    const details = err as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+    const message = `${details.message || ''} ${details.stderr || ''}`;
+    if (message.includes('PDF_PASSWORD_PROTECTED')) {
+      throw new Error('PDF is password protected. Remove the password and upload it again.');
+    }
+    if (details.killed || details.code === 'ETIMEDOUT') {
+      throw new Error('PDF inspection timed out. Try a smaller or less damaged PDF.');
+    }
+    throw new Error('PDF is corrupted or cannot be read. Please repair it and upload it again.');
+  }
 
   const parsed = JSON.parse(stdout.trim()) as PdfScanInfo;
   return {
@@ -109,7 +123,8 @@ export async function extractPdfRange(
   pdfPath: string,
   outDir: string,
   startPage: number,
-  endPage: number
+  endPage: number,
+  timeoutMs: number = 180000
 ): Promise<{ markdownPath: string; markdown: string }> {
   if (!fs.existsSync(env.extractScriptPath)) {
     throw new Error(`extract.py not found at ${env.extractScriptPath}`);
@@ -134,7 +149,7 @@ export async function extractPdfRange(
     ],
     {
       cwd: env.rootDir,
-      timeout: 180000,
+      timeout: timeoutMs,
       maxBuffer: 20 * 1024 * 1024,
     }
   );
@@ -146,6 +161,66 @@ export async function extractPdfRange(
 
   const markdown = fs.readFileSync(markdownPath, 'utf-8');
   return { markdownPath, markdown };
+}
+
+/** Create a one-page PDF before extraction so only selected pages enter the parser. */
+export async function cutPdfPage(
+  pdfPath: string,
+  pageNumber: number,
+  outputPath: string
+): Promise<void> {
+  const py = await resolvePythonWithPyMuPdf();
+  const inline = [
+    'import sys, pymupdf as fitz',
+    'src=fitz.open(sys.argv[1])',
+    'page=int(sys.argv[3])',
+    'if src.needs_pass: raise SystemExit("PDF_PASSWORD_PROTECTED")',
+    'if page < 1 or page > len(src): raise SystemExit("PDF_PAGE_RANGE_INVALID")',
+    'out=fitz.open()',
+    'out.insert_pdf(src, from_page=page-1, to_page=page-1)',
+    'out.save(sys.argv[2])',
+    'out.close(); src.close()',
+  ].join('\n');
+  try {
+    await execFileAsync(
+      py.bin,
+      [...py.baseArgs, '-c', inline, pdfPath, outputPath, String(pageNumber)],
+      { timeout: 15000, maxBuffer: 1024 * 1024 }
+    );
+  } catch (err) {
+    const details = err as NodeJS.ErrnoException & { stderr?: string };
+    const message = `${details.message || ''} ${details.stderr || ''}`;
+    if (message.includes('PDF_PASSWORD_PROTECTED')) {
+      throw new Error('PDF is password protected. Remove the password and upload it again.');
+    }
+    if (message.includes('PDF_PAGE_RANGE_INVALID')) {
+      throw new Error(`Page ${pageNumber} is outside this PDF.`);
+    }
+    throw new Error('PDF is corrupted or cannot be read.');
+  }
+}
+
+export async function renderPdfPagePng(
+  pdfPath: string,
+  pageNumber: number,
+  outputPath: string
+): Promise<Buffer> {
+  const py = await resolvePythonWithPyMuPdf();
+  const inline = [
+    'import sys, pymupdf as fitz',
+    'doc=fitz.open(sys.argv[1])',
+    'if doc.needs_pass: raise SystemExit("PDF_PASSWORD_PROTECTED")',
+    'page=int(sys.argv[3])',
+    'if page < 1 or page > len(doc): raise SystemExit("PDF_PAGE_RANGE_INVALID")',
+    'doc[page-1].get_pixmap(matrix=fitz.Matrix(2,2), alpha=False).save(sys.argv[2])',
+    'doc.close()',
+  ].join('\n');
+  await execFileAsync(
+    py.bin,
+    [...py.baseArgs, '-c', inline, pdfPath, outputPath, String(pageNumber)],
+    { timeout: 15000, maxBuffer: 1024 * 1024 }
+  );
+  return fs.readFileSync(outputPath);
 }
 
 export interface ParsedMarkdownPages {

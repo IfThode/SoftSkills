@@ -28,6 +28,7 @@ export type PendingCourseAction =
   | 'resume'
   | 'schedule'
   | 'send-day'
+  | 'retry-extraction'
   | 'delete'
   | 'delete-lessons'
   | 'clear-reading'
@@ -278,14 +279,16 @@ export function useCourseWorkspace(enabled: boolean = true) {
 
   useEffect(() => {
     if (!selectedCourse) return;
-    if (
+    const extractionRunning = selectedCourse.extraction_status === 'running';
+    if (!extractionRunning && (
       selectedCourse.status !== 'generating' &&
       selectedCourse.status !== 'active'
-    ) {
+    )) {
       return;
     }
 
-    const intervalMs = selectedCourse.status === 'generating' ? 2500 : 12000;
+    const intervalMs =
+      extractionRunning || selectedCourse.status === 'generating' ? 2500 : 12000;
     const timer = setInterval(() => {
       void refreshCourseDetail(selectedCourse.id).catch(() => {});
     }, intervalMs);
@@ -364,6 +367,22 @@ export function useCourseWorkspace(enabled: boolean = true) {
     },
     [notify, refreshCourseDetail, selectedCourse, updateSelectedCourse]
   );
+
+  const retryFailedPdfPages = useCallback(async () => {
+    if (!selectedCourse || courseActionLockRef.current) return;
+    courseActionLockRef.current = true;
+    setPendingAction('retry-extraction');
+    try {
+      const result = await api.retryFailedPdfPages(selectedCourse.id);
+      notify('info', `Retrying ${result.retriedCount} failed PDF page(s).`);
+      await refreshCourseDetail(selectedCourse.id);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Could not retry failed PDF pages.');
+    } finally {
+      courseActionLockRef.current = false;
+      setPendingAction(null);
+    }
+  }, [notify, refreshCourseDetail, selectedCourse]);
 
   const pauseCourse = useCallback(async () => {
     if (!selectedCourse || courseActionLockRef.current) return;
@@ -1205,6 +1224,7 @@ export function useCourseWorkspace(enabled: boolean = true) {
     registerUploadedCourse,
     updateSelectedCourse,
     startCourse,
+    retryFailedPdfPages,
     pauseCourse,
     resumeCourse,
     sendDueDayNow,

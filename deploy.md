@@ -166,7 +166,7 @@ Migrations are idempotent and defined in `server/src/db/connection.ts` (`runMigr
 
 ## 9. Configure GitHub Repository Secrets & Test Wake-up Workflow
 
-The workflow at [.github/workflows/render-wake.yml](.github/workflows/render-wake.yml) runs every 10 minutes and supports manual dispatch.
+The workflow at [.github/workflows/render-wake.yml](.github/workflows/render-wake.yml) runs every 5 minutes as a backup and supports manual dispatch. The primary delivery trigger should be cron-job.org every minute; setup steps are in the README section **How scheduling and extraction work**.
 
 1. Open your GitHub repository → **Settings → Secrets and variables → Actions → New repository secret**.
 2. Add:
@@ -176,9 +176,9 @@ The workflow at [.github/workflows/render-wake.yml](.github/workflows/render-wak
 4. Click **Run workflow** to test immediately:
    - Step **Wake Render backend health endpoint** retries up to 6 times (every 15s) to absorb Render free-tier cold starts.
    - Step **Trigger protected due-lesson cron tick** sends `POST /api/internal/cron/tick` with `Authorization: Bearer <RENDER_CRON_SECRET>`.
-   - Verify the job succeeds with HTTP `200` and prints `{ "ok": true, "deliveredCount": ... }` without revealing secrets.
+   - Verify the job succeeds with HTTP `200` and reports `claimed`, `sent`, `failed`, `retried`, and `durationMs` without revealing secrets.
 
-> **Note:** GitHub Actions cron schedules run on a best-effort basis and can experience slight platform delays. Scheduled deliveries use Neon timestamps + PostgreSQL advisory locks (`pg_try_advisory_lock`) + atomic lesson row claims so repeated triggers never send duplicate lessons.
+> **Note:** GitHub Actions cron schedules run on a best-effort basis and can experience slight platform delays. Repeated triggers are protected by PostgreSQL advisory locks and atomic lesson row claims. `/api/health` is a stateless keep-warm check; `/health` remains the detailed Render health check.
 
 ---
 

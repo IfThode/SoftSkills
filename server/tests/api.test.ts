@@ -43,7 +43,7 @@ test('HTTP API health, CORS, Cloudinary upload/preview, 6082520260/5 mapping, pr
   assert.equal(rootJson.ok, true);
   assert.equal(rootJson.service, 'course-to-telegram-api');
 
-  // 1. /health and /api/health return DB + service status without leaking secrets
+  // 1. /health returns detailed status; /api/health is a DB-free keep-warm probe
   const healthRes = await fetch(`${baseUrl}/health`);
   assert.equal(healthRes.status, 200);
   const health = (await healthRes.json()) as Record<string, unknown>;
@@ -52,6 +52,12 @@ test('HTTP API health, CORS, Cloudinary upload/preview, 6082520260/5 mapping, pr
   assert.equal(health.cloudinaryConfigured, true);
   assert.equal('geminiApiKey' in health, false);
   assert.equal('telegramBotToken' in health, false);
+  const keepWarmRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(keepWarmRes.status, 200);
+  assert.deepEqual(await keepWarmRes.json(), {
+    ok: true,
+    service: 'course-to-telegram-api',
+  });
 
   // 2. CORS allows configured Vercel origin and rejects unknown origins in production
   const okCors = await fetch(`${baseUrl}/health`, {
@@ -251,6 +257,20 @@ test('HTTP API health, CORS, Cloudinary upload/preview, 6082520260/5 mapping, pr
     const cronJson2 = (await cronRes2.json()) as { deliveredCount: number };
     assert.equal(cronJson2.deliveredCount, 0);
     assert.equal(telegramSendCount, 1);
+
+    const cronStatusRes = await fetch(`${baseUrl}/api/internal/cron/status`, {
+      headers: { Authorization: 'Bearer test-cron-secret-value-123' },
+    });
+    assert.equal(cronStatusRes.status, 200);
+    const cronStatus = (await cronStatusRes.json()) as {
+      lastTickAt: string | null;
+      pending: number;
+      sending: number;
+      failed: number;
+      oldestOverdueLessonAgeSeconds: number | null;
+    };
+    assert.ok(cronStatus.lastTickAt);
+    assert.equal(cronStatus.sending, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

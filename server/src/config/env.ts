@@ -129,6 +129,9 @@ export function parseOrigins(raw: string): string[] {
 const databaseUrl = (process.env.DATABASE_URL || '').trim();
 const databaseDirectUrl =
   (process.env.DATABASE_DIRECT_URL || '').trim() || databaseUrl;
+const enableInternalScheduler =
+  (process.env.ENABLE_INTERNAL_SCHEDULER || 'true').trim().toLowerCase() !==
+  'false';
 
 export const env = {
   nodeEnv: (process.env.NODE_ENV || 'development').trim(),
@@ -169,12 +172,14 @@ export const env = {
     process.env.CORS_ALLOWED_ORIGINS || process.env.FRONTEND_URL || ''
   ),
   cronSecret: (process.env.CRON_SECRET || '').trim(),
+  enableInternalScheduler,
   authUsername: (process.env.AUTH_USERNAME || '').trim(),
   authMasterPassword: (process.env.AUTH_MASTER_PASSWORD || '').trim(),
   authTokenSecret: (process.env.AUTH_TOKEN_SECRET || '').trim(),
 
   // Extraction & Scheduling
   pythonBin: (process.env.PYTHON_BIN || '').trim(),
+  ocrModel: (process.env.OCR_MODEL || 'gemini-2.5-flash').trim(),
   defaultTimezone:
     (process.env.DEFAULT_TIMEZONE || '').trim() ||
     Intl.DateTimeFormat().resolvedOptions().timeZone ||

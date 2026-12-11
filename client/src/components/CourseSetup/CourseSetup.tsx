@@ -194,7 +194,17 @@ export function CourseSetup({
 
     try {
       await api.updateCourseConfig(course.id, buildPayload());
-      const { topics: detected } = await api.detectTopics(course.id);
+      const detection = await api.detectTopics(course.id);
+      if (detection.extracting) {
+        const detail = await api.getCourseDetail(course.id);
+        onCourseUpdated(detail.course);
+        onNotify(
+          'info',
+          'PDF extraction was queued. Topic detection will be available when its pages finish.'
+        );
+        return;
+      }
+      const detected = detection.topics || [];
       const existingBySlug = new Map(topics.map((t) => [t.topic_slug, t]));
       const merged: CourseTopic[] = detected.map((d, idx) => {
         const prev = existingBySlug.get(d.topic_slug);

@@ -4,6 +4,25 @@ import {
   validateMessageThreadId,
 } from './telegramIdentifier.js';
 
+const GLOBAL_SEND_GAP_MS = 100;
+const GROUP_SEND_GAP_MS = 3000;
+let globalNextSendAt = 0;
+const groupNextSendAt = new Map<string, number>();
+
+async function waitForSendCapacity(chatId: string): Promise<void> {
+  const now = Date.now();
+  const allowedAt = Math.max(
+    now,
+    globalNextSendAt,
+    groupNextSendAt.get(chatId) || 0
+  );
+  globalNextSendAt = allowedAt + GLOBAL_SEND_GAP_MS;
+  groupNextSendAt.set(chatId, allowedAt + GROUP_SEND_GAP_MS);
+  if (allowedAt > now) {
+    await new Promise((resolve) => setTimeout(resolve, allowedAt - now));
+  }
+}
+
 export class TelegramDeliveryError extends Error {
   readonly statusCode: number | null;
   readonly retryable: boolean;
@@ -63,7 +82,8 @@ async function callTelegram<T>(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = rawMessage.split(token).join('[redacted]');
     throw new TelegramDeliveryError(`Telegram request failed: ${message}`, {
       retryable: true,
     });
@@ -189,6 +209,7 @@ export async function sendLessonDocument(params: {
   messageThreadId: number;
   filename: string;
   markdownContent: string;
+  timeoutMs?: number;
 }): Promise<{ messageId: number }> {
   let chatId: string;
   try {
@@ -210,6 +231,8 @@ export async function sendLessonDocument(params: {
     );
   }
 
+  await waitForSendCapacity(chatId);
+
   // Strictly deliver ONLY the generated Markdown document to the mapped forum topic.
   // No caption, no status messages, no extra announcements.
   const form = new FormData();
@@ -223,7 +246,7 @@ export async function sendLessonDocument(params: {
   const sent = await callTelegram<{ message_id: number }>(
     'sendDocument',
     form,
-    45000
+    params.timeoutMs ?? 45000
   );
 
   return { messageId: sent.message_id };
